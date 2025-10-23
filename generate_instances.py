@@ -508,3 +508,126 @@ def generate_capacited_facility_location(n_customers, n_facilities, ratio, rng):
     b = A_b[:, -1]
 
     return A, b, c
+
+
+def generate_dea_lp(X, Y, dmu_index, orientation='input', rts='CCR'):
+    """
+    Build a DEA LP instance (A, b, c) in standard "A @ z <= b, minimize c^T z" form.
+
+    Parameters
+    ----------
+    X : np.ndarray, shape (m_inputs, n_dmus)
+        Inputs for each DMU (columns are DMUs).
+    Y : np.ndarray, shape (s_outputs, n_dmus)
+        Outputs for each DMU (columns are DMUs).
+    dmu_index : int
+        The target DMU index (0-based) to evaluate.
+    orientation : {"input", "output"}
+        DEA orientation.
+    rts : {"CCR", "BCC"}
+        Returns to scale: CCR = constant returns (CRS), BCC = variable returns (VRS).
+
+    Returns
+    -------
+    A : np.ndarray
+        Inequality matrix so that A @ z <= b.
+    b : np.ndarray
+        Inequality RHS.
+    c : np.ndarray
+        Objective vector for minimization.
+
+    Notes
+    -----
+    - Variables are ordered as z = [lambda_0..lambda_{n-1}, tau], where
+      tau = theta (input-oriented CCR/BCC, objective minimize tau) or
+            phi   (output-oriented CCR/BCC, objective minimize -phi).
+    - For BCC (VRS), the convexity constraint sum_j lambda_j = 1 is encoded
+      by two inequalities: sum_j lambda_j <= 1 and -sum_j lambda_j <= -1.
+    - All lambda_j are implicitly nonnegative via box bounds in the solver;
+      set bounds=(0, upper) when solving if needed.
+    """
+    X = np.asarray(X, dtype=float)
+    Y = np.asarray(Y, dtype=float)
+    m, n = X.shape
+    s, n_y = Y.shape
+    assert n == n_y, "X and Y must have the same number of DMUs (columns)."
+    assert 0 <= dmu_index < n, "dmu_index out of range"
+
+    if orientation not in {"input", "output"}:
+        raise ValueError("orientation must be 'input' or 'output'")
+    if rts not in {"CCR", "BCC"}:
+        raise ValueError("rts must be 'CCR' or 'BCC'")
+
+    # Decision variable: [lambda (n), tau]
+    num_vars = n + 1
+
+    rows = []
+    rhs = []
+
+    if orientation == 'input':
+        # Input-oriented (minimize theta):
+        #   X @ lambda <= theta * x_o      (for each input i)
+        #   Y @ lambda >= y_o              (for each output r)
+        # Convert to A z <= b with z = [lambda; theta]
+
+        # Input constraints: sum_j x_{ij} * lambda_j - x_{io} * theta <= 0
+        for i in range(m):
+            row = np.zeros(num_vars)
+            row[:n] = X[i, :]
+            row[n] = -X[i, dmu_index]
+            rows.append(row)
+            rhs.append(0.0)
+
+        # Output constraints: - sum_j y_{rj} * lambda_j <= - y_{ro}
+        for r in range(s):
+            row = np.zeros(num_vars)
+            row[:n] = -Y[r, :]
+            # theta coefficient is 0
+            rows.append(row)
+            rhs.append(-Y[r, dmu_index])
+
+        # Objective: minimize theta
+        c = np.zeros(num_vars)
+        c[n] = 1.0
+
+    else:  # orientation == 'output'
+        # Output-oriented (maximize phi) -> minimize -phi:
+        #   X @ lambda <= x_o              (for each input i)
+        #   Y @ lambda >= phi * y_o        (for each output r)
+        # Convert to A z <= b with z = [lambda; phi]
+
+        # Input constraints: sum_j x_{ij} * lambda_j <= x_{io}
+        for i in range(m):
+            row = np.zeros(num_vars)
+            row[:n] = X[i, :]
+            # phi coefficient is 0
+            rows.append(row)
+            rhs.append(X[i, dmu_index])
+
+        # Output constraints: - sum_j y_{rj} * lambda_j + y_{ro} * phi <= 0
+        for r in range(s):
+            row = np.zeros(num_vars)
+            row[:n] = -Y[r, :]
+            row[n] = Y[r, dmu_index]
+            rows.append(row)
+            rhs.append(0.0)
+
+        # Objective: minimize -phi
+        c = np.zeros(num_vars)
+        c[n] = -1.0
+
+    # BCC (VRS) convexity constraint: sum_j lambda_j = 1
+    if rts == 'BCC':
+        row_le = np.zeros(num_vars)
+        row_le[:n] = 1.0
+        rows.append(row_le)
+        rhs.append(1.0)
+
+        row_ge = -row_le.copy()
+        rows.append(row_ge)
+        rhs.append(-1.0)
+
+    A = np.vstack(rows) if rows else np.zeros((0, num_vars))
+    b = np.asarray(rhs, dtype=float)
+    return A, b, c
+
